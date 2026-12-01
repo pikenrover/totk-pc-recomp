@@ -28,12 +28,149 @@ implement shared process-memory aliases on Linux, and fix original-function recu
 write in generated C. Preserving the caller address is necessary for UltraCam to read its own controls while it
 suppresses the game's input during freecam. See [mod support](docs/mods.md#code-plugins-exefs-subsdk) for details.
 
-### Compile with ZGW on Linux
+### Installing this fork
 
-Use this fork's source for **both** the runtime and the generator. An upstream setup AppImage or its prebuilt
-`libtotkrt.a` does not contain these fixes. The commands below build the runtime from source and deliberately omit
+This fork provides source build instructions, not a downloadable installer or a ready-to-play game:
+
+- **Linux:** use [Compile with ZGW on Linux](#compile-with-zgw-on-linux), the tested platform.
+- **Windows:** use [Compile with ZGW on Windows](#compile-with-zgw-on-windows-experimental), an experimental path.
+
+Use this fork's source for **both** the runtime and the generator. Upstream setup downloads and their prebuilt
+runtime libraries do not contain these fixes. Both procedures build the runtime from source and deliberately omit
 `--runtime-lib`. Do not mix an older setup's automatic rebuild with this build; rebuild with these commands when
-you change the mod. No custom setup release is provided by this fork.
+you change the mod. No custom setup release is provided by this fork. Both platforms need your own game files,
+console keys, the 1.2.1 update and a separately obtained ZGW 1.0.7 installation. Allow about 60 GB for the work folder.
+Run each command individually and resolve errors before proceeding to the next command.
+
+### Compile with ZGW on Windows (experimental)
+
+**Windows ZGW compatibility is unverified.** The immediate shared process-memory alias implementation is Linux-only;
+Windows currently uses the upstream copied-alias fallback. The commands below describe how to build and test this
+fork on Windows, but do not establish that ZGW or UltraCam will work there. If you need the verified configuration,
+use the Linux procedure. Do not copy the Linux executable or its runtime archive into a Windows install.
+
+1. On Windows 10 or later, install Git, uv, MSYS2 UCRT64, Visual Studio C++ Build Tools (including the Windows SDK),
+   .NET 10 SDK and a current Vulkan 1.3-capable GPU driver. Install the UCRT64 Clang/lld/Ninja and dependency packages
+   listed in [Toolchain](docs/building.md#toolchain), including SDL3, Opus, libvpx, zstd, Vulkan headers and VMA.
+   Keep the default `C:\msys64` location; the build scripts use its UCRT64 tools. Follow that page's PATH setup for
+   `vswhere.exe`, which the shader translator's NativeAOT build needs. Use **PowerShell** for the commands below,
+   from the repository root, rather than the MSYS2 shell.
+
+   ```powershell
+   git clone https://github.com/pikenrover/totk-pc-recomp.git
+   cd totk-pc-recomp
+   uv venv --python 3.12 .venv
+   uv pip install --python .venv/Scripts/python.exe -r tools/requirements.txt
+   uv venv --python 3.14 .venv-py314
+   uv pip install --python .venv-py314/Scripts/python.exe -r tools/requirements-py314.txt
+   Copy-Item config.example.toml config.local.toml
+   notepad config.local.toml
+   ```
+
+   In `config.local.toml`, set your base game, **1.2.1** update and console-key paths. Keep `[work] dir = 'build'`
+   for the paths below. Save and close the editor before continuing. Then build the extraction tool, extract and
+   verify your own files, and build the shader translator:
+
+   ```powershell
+   .venv\Scripts\python.exe tools\build_hactool.py
+   .venv-py314\Scripts\python.exe tools\extract.py
+   .venv\Scripts\python.exe tools\build_xlate.py
+   ```
+
+2. Create the local build folders and unpack your ZGW archive into `build\zgw\mods\Zelda Gone Wild`.
+   Its `exefs` and `romfs` folders must sit directly inside that folder. The tested package has bundled UltraCam in
+   `exefs\subsdk1` and ZGW in `exefs\subsdk2`; keep both and do not install another UltraCam beside them.
+
+   ```powershell
+   New-Item -ItemType Directory -Force -Path "build\zgw\mods\Zelda Gone Wild", "build\zgw\build-cache", "build\zgw\profile\sdcard\UltraCam\TOTK\Config" | Out-Null
+   ```
+
+   Copy your working UltraCam configuration into `build\zgw\profile\sdcard\UltraCam\TOTK\Config`, including
+   `Inputs.yaml`. In `Heap.ini`, use `TextureHeap = 1.13`, `RSDB = 1.10` and `GameUI = 1.01` under `[HeapScale]`.
+   Set `AutoConnect = False` under `[Console]` in `Console.ini`. These are the settings from the tested Linux setup;
+   applying them does not resolve the Windows alias limitation.
+
+3. Set these paths in the same PowerShell session, collect the mod's patches and compile the initial service-run
+   executable. PowerShell's backtick at the end of a continued line must have no spaces after it.
+
+   ```powershell
+   $zgwExefs = "$PWD\build\extracted\v121\exefs"
+   $zgwRomfs = "$PWD\build\extracted\v121\romfs"
+   $zgwMods = "$PWD\build\zgw\mods"
+   $zgwProfile = "$PWD\build\zgw\profile"
+   $zgwPlugins = "$zgwMods\Zelda Gone Wild\exefs\subsdk1,$zgwMods\Zelda Gone Wild\exefs\subsdk2"
+
+   .venv\Scripts\python.exe tools\exefs_patches.py `
+     --exefs "$zgwExefs" --mods "$zgwMods" `
+     --patches recomp\patches-v121.txt --out build\zgw\patches-exefs.txt `
+     --status build\zgw\build-cache\exefs.status --data build\zgw\build-cache\exefs.data
+
+   .venv\Scripts\python.exe recomp\gen.py `
+     --exefs "$zgwExefs" --plugins "$zgwPlugins" `
+     --patches build\zgw\patches-exefs.txt --out generated\zgw
+
+   .venv-py314\Scripts\python.exe tools\make_romfs_patches.py --version v121
+
+   .venv\Scripts\python.exe tools\build_game.py --version v121 --cpu v3 `
+     --gen generated\zgw --out build\zgw `
+     --exefs "$zgwExefs" --romfs "$zgwRomfs" --profile "$zgwProfile"
+   ```
+
+   The examples target AVX2/FMA CPUs with `--cpu v3`, matching the tested Linux build. On an older SSE4.2 CPU,
+   use `--cpu v2` in **both** build commands; that configuration is also unverified for ZGW.
+
+4. Validate both plugins, then regenerate with their hooks and build the final executable. Stop at any failed
+   command; the next command must not use stale output from an earlier attempt. Both plugins must be accepted.
+   A black screen or a refused hook on Windows may require a Windows implementation of shared aliases; forcing a
+   refused plugin on or selecting **Use without its code** does not establish that the mod works.
+
+   ```powershell
+   .venv\Scripts\python.exe tools\exefs_plugins.py `
+     --exe build\zgw\totk.exe --out build\zgw\plugin-service `
+     --mods "$zgwMods" --exefs "$zgwExefs" `
+     --patches build\zgw\patches-exefs.txt --patches-out build\zgw\patches-plugins.txt `
+     --status build\zgw\build-cache\plugins.status --entries-out build\zgw\plugin-entries.txt
+
+   .venv\Scripts\python.exe recomp\gen.py `
+     --exefs "$zgwExefs" --plugins "$zgwPlugins" `
+     --patches build\zgw\patches-plugins.txt --out generated\zgw
+
+   .venv\Scripts\python.exe tools\exefs_patches.py `
+     --exefs "$zgwExefs" --status build\zgw\build-cache\exefs.status `
+     --data build\zgw\build-cache\exefs.data --folded generated\zgw\main\folded.txt
+
+   .venv\Scripts\python.exe tools\build_game.py --version v121 --cpu v3 `
+     --gen generated\zgw --out build\zgw `
+     --exefs "$zgwExefs" --romfs "$zgwRomfs" --profile "$zgwProfile"
+
+   Copy-Item totk.ini.example build\zgw\totk.ini
+   .\build\zgw\totk.exe --selftest
+   .\build\zgw\totk.exe --probe-kernel
+   ```
+
+   If `plugin-entries.txt` reports missing function entries, use the entry-discovery procedure in `installer/steps.py`
+   described in the Linux section below. Do not edit generated C. Keep the mod directory name and plugin order
+   unchanged between service runs and the final build.
+
+5. Set `mods_rebuild = off` under `[mods]` in `build\zgw\totk.ini` for this manual build. Copy the translator you
+   built locally and fetch the pinned reference checkouts needed by shader preparation. `bash` below is Git Bash
+   or MSYS2 Bash; if it is not on PATH, run `tools/fetch_refs.sh` from that shell at the repository root.
+
+   ```powershell
+   Copy-Item -Path "build\xlate\totk_xlate.exe", "build\xlate\totk_xlate.id" -Destination build\zgw
+   bash tools/fetch_refs.sh
+   .venv-py314\Scripts\python.exe tools\prepare_shaders.py build\zgw --version v121 `
+     --exefs "$zgwExefs" --romfs "$zgwRomfs"
+   .\build\zgw\totk.exe
+   ```
+
+   Keep the runtime DLLs that `build_game.py` places beside the executable. Launch from this build folder; do not
+   overlay it onto an upstream installer-managed folder. Back up saves before importing them into
+   `build\zgw\profile\save`. Check `build\zgw\logs\totk.log` for both enabled plugins. If gameplay loads, test
+   **ZL + Down**, freecam movement/rotation, a second **ZL + Down**, and ordinary movement after exit. A successful
+   compile or plugin service run alone is not proof of Windows gameplay compatibility.
+
+### Compile with ZGW on Linux
 
 1. Clone this fork and follow [Building from source](docs/building.md), including its Linux toolchain requirements,
    Python environments, `config.local.toml`, extraction/verification of your own **1.2.1** game files, and shader
@@ -43,6 +180,22 @@ you change the mod. No custom setup release is provided by this fork.
    ```sh
    git clone https://github.com/pikenrover/totk-pc-recomp.git
    cd totk-pc-recomp
+   uv venv --python 3.12 .venv
+   uv pip install --python .venv/bin/python -r tools/requirements.txt
+   uv venv --python 3.14 .venv-py314
+   uv pip install --python .venv-py314/bin/python -r tools/requirements-py314.txt
+   cp config.example.toml config.local.toml
+   ```
+
+   Linux requires kernel 6.7 or later, glibc 2.34 or later and a Vulkan 1.3 driver. Install Clang/lld, Ninja, make,
+   pkg-config, .NET 10 SDK and the development packages for SDL3, Opus, libvpx, zstd, Vulkan and VMA as described
+   in [Linux requirements](docs/building.md#linux-in-progress). Edit `config.local.toml` to point at your own files
+   and the **1.2.1** update, keeping `[work] dir = 'build'`, then run:
+
+   ```sh
+   .venv/bin/python tools/build_hactool.py
+   .venv-py314/bin/python tools/extract.py
+   .venv/bin/python tools/build_xlate.py
    ```
 
 2. Create the private build folders, then unpack your separately obtained ZGW 1.0.7 installation so it has this
@@ -147,9 +300,11 @@ you change the mod. No custom setup release is provided by this fork.
    beside `build/zgw/totk`, then run:
 
    ```sh
+   cp build/xlate/totk_xlate build/xlate/totk_xlate.id build/zgw/
+   bash tools/fetch_refs.sh
    .venv-py314/bin/python tools/prepare_shaders.py build/zgw --version v121 \
      --exefs "$ZGW_EXEFS" --romfs "$ZGW_ROMFS"
-   build/zgw/totk
+   ./build/zgw/totk
    ```
 
    Back up your saves before importing them into the profile. At startup, confirm both plugins have their hooks
@@ -237,11 +392,14 @@ native speakers are welcome.
 
 ## Installing
 
+The downloads in this section are **upstream installers**, which do not include this fork's ZGW compatibility
+changes. To install this fork with ZGW, follow [Installing this fork](#installing-this-fork) above instead.
+
 ### Windows
 
 Requirements: Windows 10 or later, an x86-64 CPU with SSE4.2 (AVX2/FMA machines get a faster build), a GPU with Vulkan 1.3 (`VK_EXT_external_memory_host` recommended: without it the game copies its memory pools and runs slower), about 36 GiB free during setup (20 GiB after).
 
-1. Download `TotK-Setup-<version>-windows.zip` from [Releases](../../releases/latest) and unpack it.
+1. Download `TotK-Setup-<version>-windows.zip` from [upstream Releases](https://github.com/valentderah/totk-pc-recomp/releases/latest) and unpack it.
 2. Start `TotK-Setup.exe`. If SmartScreen warns about an unsigned app, choose *More info*, then *Run anyway*.
 3. Pick your game files, the language and an install folder, and press *Start*. The setup builds the game once. With
    an NVIDIA RTX GPU it also downloads NVIDIA DLSS, unless you untick *Download NVIDIA DLSS*; turn DLSS on in the
@@ -253,7 +411,7 @@ Requirements: Windows 10 or later, an x86-64 CPU with SSE4.2 (AVX2/FMA machines 
 
 Requirements: as on Windows, plus Linux 6.7 or later and glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, SteamOS 3).
 
-1. Download `TotK-Setup-x86_64.AppImage` from [Releases](../../releases/latest), or build it ([docs/installer.md](docs/installer.md), "Linux release").
+1. Download `TotK-Setup-x86_64.AppImage` from [upstream Releases](https://github.com/valentderah/totk-pc-recomp/releases/latest), or build it ([docs/installer.md](docs/installer.md), "Linux release").
 2. Make it executable (`chmod +x TotK-Setup-x86_64.AppImage`) and start it. On a Steam Deck, do this in Desktop Mode.
 3. Pick your game files, the language and an install folder, and press *Start*.
 4. Play `totk` from the install folder.
