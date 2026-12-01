@@ -1708,7 +1708,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
     switch (imm) {
     case 0x08: {   // CreateThread(-> w1 handle; x1 entry, x2 arg, x3 stack top, w4 priority, w5 core)
         int prio = (int)x[4], core = (int)x[5];
-        if (!x[1] || !x[3] || prio < 28 || prio > 59 || core < -3 || core > 2) {
+        if (!x[1] || !x[3] || prio < 0 || prio > 63 || core < -3 || core > 2) {
             x[0] = R_BAD_STATE;
             return 1;
         }
@@ -1796,7 +1796,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         return 1;
     }
     case 0x0D: {   // SetThreadPriority(w0 handle, w1 priority)
-        if ((uint32_t)x[1] < 28 || (uint32_t)x[1] > 59) {
+        if ((uint32_t)x[1] > 63) {
             x[0] = R_BAD_STATE;
             return 1;
         }

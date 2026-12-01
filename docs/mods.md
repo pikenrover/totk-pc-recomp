@@ -144,8 +144,22 @@ keeps its own instructions in memory, only the built code changes); a write into
 another module; two runs of its start-up that differ in code; or a start-up that crashes the service run or does not
 return within two minutes.
 The row then says **Its plugin ... cannot run in the port** with the reason, and the mod stays off; **Use <mod> without
-its code** uses the rest of it, including its other plugins that were built in. UltraCam stays refused: it hooks the graphics API,
-reads input and opens sockets.
+its code** uses the rest of it, including its other plugins that were built in. Function-entry replacements in SDK code are supported as well: calls through a native override enter the
+plugin's wrapper while its set is on, and its Orig trampoline reaches the native implementation. SDK data writes,
+inline callbacks and arbitrary SDK instruction patches remain unsupported. Symbol lookup returns the real guest
+address for hook installation; indirect calls to unhooked SDK symbols reach their native replacements.
+Import observers preserve the guest caller's return address when forwarding calls, including calls through an SDK
+hook. UltraCam checks that address to keep reading its own controls while suppressing the game's controls in freecam.
+
+On Linux, process-memory aliases share the module's backing pages. Writes through one mapping are visible to
+other mappings immediately, including a hook installed over an earlier NOP patch. An inline hook whose trampoline
+resumes with a NOP runs that NOP after the callback, preserving the plugin's replacement of the original instruction.
+
+The ZGW build's bundled UltraCam uses these SDK file, input and graphics-resolver hooks. Its desktop input backend
+reports no touchscreen, and the network manager reports offline, so optional socket features remain unavailable.
+Use the same UltraCam configuration as the working Switch/emulator installation: ZGW's additional records need the
+larger RSDB heap (the tested configuration sets `RSDB = 1.10` under `[HeapScale]`). The configuration lives under
+`<profile>/sdcard/UltraCam/TOTK/Config/`.
 
 When a start-up calls into the middle of a game function, the rebuild lifts the game again with that address as a
 function start and reruns the start-up, up to four times. A plugin that reads or writes files on the SD card gets

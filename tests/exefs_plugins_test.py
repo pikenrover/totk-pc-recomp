@@ -258,7 +258,55 @@ class Check(unittest.TestCase):
         self.refused(record(svcs={'0x6': 1, '0x40': 1}), 'svc 0x40')
 
     def test_get_info(self):
-        self.refused(record(get_info={'2': 1, '18': 1}), 'GetInfo id 18')
+        self.assertEqual(self.reasons(record(get_info={'2': 1, '18': 1})), [])
+        self.refused(record(get_info={'2': 1, '19': 1}), 'GetInfo id 19')
+
+    def test_inline_hook_over_an_instruction_removed_by_the_plugin(self):
+        rec = record(original=0xF2C08708, trampoline_first=xp.NOP)
+        rec['modules'][-1]['image'] = 'plugin0.img'
+        hooks, reasons = xp.check_record(rec, IMPLS)
+        self.assertEqual(reasons, [])
+        self.assertEqual(hooks[0]['resume'], hex(xp.NOP))
+        lines = xp.plugin_lines(rec, hooks, 'test', Path('/tmp'), 'plugin0')
+        self.assertIn(f'site test main {SITE_OFF:x} f2c08708 @call:plugin0+4000 d503201f', lines)
+        # A NOP followed by anything except the exact return branch is rejected.
+        img = bytearray(rec['images']['plugin0'])
+        struct.pack_into('<I', img, TRAMP_OFF + 4, b(PLUGIN + TRAMP_OFF + 4, MAIN + SITE_OFF + 8))
+        rec['images']['plugin0'] = bytes(img)
+        self.refused(rec, 'not the original')
+
+    def test_call_tail_trampoline(self):
+        rec = record()
+        img = bytearray(rec['images']['plugin0'])
+        lr, at = MAIN + SITE_OFF + 4, PLUGIN + TRAMP_OFF
+        words = [(0xD280001E if i == 0 else 0xF280001E) | i << 21 | (lr >> (16 * i) & 0xFFFF) << 5
+                 for i in range(4)]
+        words.append(b(at + 16, MAIN + SITE_OFF + 0x40))
+        struct.pack_into('<5I', img, TRAMP_OFF, *words)
+        rec['images']['plugin0'] = bytes(img)
+        self.assertEqual(self.reasons(rec), [])
+        # A wrong LR would return into the middle of another instruction.
+        words[0] ^= 1 << 5
+        struct.pack_into('<5I', img, TRAMP_OFF, *words)
+        rec['images']['plugin0'] = bytes(img)
+        self.refused(rec, 'not the original')
+
+    def test_sdk_replace_hook_keeps_module_in_patch_lines(self):
+        sdk = 0x7004400000
+        rec = record(original=0xD10083FF)
+        rec['writes'] = [{'module': 'sdk', 'offset': SITE_OFF, 'old': 0xD10083FF,
+                          'new': b(sdk + SITE_OFF, PLUGIN + THUNK_OFF), 'fn_start': True}]
+        img = bytearray(rec['images']['plugin0'])
+        struct.pack_into('<II', img, TRAMP_OFF, 0xD10083FF, b(PLUGIN + TRAMP_OFF + 4, sdk + SITE_OFF + 4))
+        rec['images']['plugin0'] = bytes(img)
+        rec['modules'][-1]['image'] = 'plugin0.img'
+        hooks, reasons = xp.check_record(rec, IMPLS)
+        self.assertEqual(reasons, [])
+        self.assertEqual(hooks[0]['site'], 'sdk+0x1000')
+        lines = xp.plugin_lines(rec, hooks, 'test', Path('/tmp'), 'plugin0')
+        self.assertIn('expect test sdk 1000 d10083ff ' + f'{rec["writes"][0]["new"]:08x}', lines)
+        self.assertIn('orig test plugin0 2000 sdk 1000', lines)
+        self.assertTrue(any(line.startswith('site test sdk 1000 ') for line in lines))
 
     def test_import(self):
         self.refused(record(imports={'_ZN2nn2fs8MountRomEPKcPvm': 1}), 'the import _ZN2nn2fs8MountRom')
@@ -299,7 +347,7 @@ class Check(unittest.TestCase):
 
     def test_write_other_module(self):
         w = [{'module': 'sdk', 'offset': 0x100, 'old': 0, 'new': 1}]
-        self.refused(record(writes=w), 'a write outside main: sdk+0x100')
+        self.refused(record(writes=w), 'SDK hooks must replace a function entry')
 
     def code(self, rec):
         """The hooks of an accepted record, which must all be new code (recomp/patches.py `code`)."""
@@ -939,7 +987,8 @@ class Generator(unittest.TestCase):
     def emit(self, table, name, entry, end, origs=()):
         mod = gen.open_module(name, self.d / ('exefs/main' if name == 'main' else 'subsdk9'), self.bases[name], table,
                               plugin=name != 'main')
-        e = gen.Emitter(mod, {entry}, table.for_module(name, self.bases[name]), origs=set(origs))
+        e = gen.Emitter(mod, {entry}, table.for_module(name, self.bases[name]), origs=set(origs),
+                        codes=table.codes_for(name, self.bases[name]))
         return gen.chunk_text(name, 0, e, [(entry, end)])
 
     def test_inline_hook_calls_the_stub_then_the_original(self):
@@ -1043,6 +1092,17 @@ class Generator(unittest.TestCase):
         tab = gen.table_text('plugin0', [pb + 0x4200, pb + 0x2000], {pb + 0x2000: gen.orig_name(m)})
         self.assertIn(f'void fo_{m:x}(Cpu *c);', tab)
         self.assertIn(f'fo_{m:x}', tab[tab.index('_fn_ptrs'):])
+
+    def test_orig_with_internal_code_patch_does_not_reenter_wrapper(self):
+        pb, m = self.bases['plugin0'], self.bases['main'] + FN
+        t = self.table(f'site mod_x main {FN:x} aa0003f3 {b(m, pb + 0x4200):08x}',
+                       [f'orig mod_x plugin0 2000 main {FN:x}', 'seed plugin0 4200',
+                        f'code mod_x main {FN + 4:x} aa1303e0 d503201f'])
+        c = self.emit(t, 'main', m, m + 12, origs=[m])
+        copy = c[c.index(f'void fo_{m:x}(Cpu *c) {{'):c.index(f'static void fw0_{m:x}(Cpu *c) {{')]
+        self.assertNotIn('rt_patch_on', copy)
+        self.assertNotIn(f'fw0_{m:x}(c)', copy)
+        self.assertIn(f'fw0_{m:x}(c)', c[:c.index(f'void fo_{m:x}')])
 
     def test_branch_hook_on_a_flag_write_leaves_with_the_flags_before_it(self):
         # cmp x0, x1; cmp x2, x3 (b to the plugin's trampoline, which runs the cmp); b.eq +8; ret; ret

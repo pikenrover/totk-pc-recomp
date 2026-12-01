@@ -414,6 +414,8 @@ static double now_s(void) { return (double)plat_now_ns() / 1e9; }
 
 static volatile int host_probe_hits;
 static void host_probe(Cpu *c) { host_probe_hits++; c->x[0] = 42; }
+static void caller_probe(Cpu *c) { c->x[0] = c->x[30]; c->x[30] = 0; }
+static void observer_probe(Cpu *c) { rt_original(c); }
 
 // The instruction set build_game.py --cpu compiled for: v3 (AVX2/FMA/BMI2, the default) or v2 (SSE4.2/POPCNT).
 #ifndef RT_CPU_LEVEL
@@ -561,6 +563,9 @@ static int selftest(void) {
     check_cpu();
     check_layout();
     uint64_t probe = hostfn_register("<selftest probe>", host_probe);
+    uint64_t caller = hostfn_register("<caller probe>", caller_probe);
+    uint64_t observer = hostfn_register_observer("<observer probe>", observer_probe, caller);
+    uint64_t outer = hostfn_register_observer("<outer observer probe>", observer_probe, observer);
 
     double t0 = now_s();
     hostfn_seal();
@@ -577,8 +582,16 @@ static int selftest(void) {
     uint64_t r = rt_call(c, probe, 1, (uint64_t)7);
     CHECK(rt_dispatch_lookup(probe) && r == 42 && host_probe_hits == 1 && c->x[30] == 0,
           "a registered host function does not dispatch through rt_call");
-    CHECK(!rt_dispatch_lookup(probe + 16), "an unregistered host-function address dispatches");
+    CHECK(!rt_dispatch_lookup(outer + 16), "an unregistered host-function address dispatches");
     CHECK(rt_dispatch_lookup(RT_RET_HOST), "the rt_call return sentinel is not registered");
+    c->x[30] = 0x7005e12340ull;
+    c->pc = 0x7000123450ull;
+    r = rt_forward(c, outer);
+    CHECK(r == 0x7005e12340ull && c->x[30] == r && c->pc == 0x7000123450ull,
+          "nested import observers lost the guest caller or failed to restore LR and pc");
+    r = rt_call(c, outer, 0);
+    CHECK(r == RT_RET_HOST && c->x[30] == 0x7005e12340ull && c->pc == 0x7000123450ull,
+          "an actual host call lost its return sentinel or caller state");
     plat_aligned_free(c);
     bench(mods, n);
 

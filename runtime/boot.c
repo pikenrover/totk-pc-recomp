@@ -144,13 +144,14 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         return;
     }
     if (!strcmp(what, "nvn")) {
-        if (ret != main_mod->base + NVN_RET)
+        int hooked = plugins_native_hook(ldr_symbol("nvnBootstrapLoader"), 1);
+        if (ret != main_mod->base + NVN_RET && !hooked)
             rt_fatal("boot: first NVN call %s(\"%s\") from %s, expected main+%#llx", "nvnBootstrapLoader", detail, at,
                      (unsigned long long)NVN_RET);
         if (!plat_cas32(&checkpoint_seen, 0, 0))
             rt_fatal("boot: first NVN call before the SetFocusHandlingMode checkpoint");
-        rt_logf("boot: first NVN call nvnBootstrapLoader(\"%s\") from main+%#llx\n", detail,
-               (unsigned long long)(ret - main_mod->base));
+        rt_logf("boot: first NVN call nvnBootstrapLoader(\"%s\") from %s%s\n", detail, at,
+                hooked ? " (through the mod's graphics resolver)" : "");
         if (rt_config()->seconds) return;   // --seconds: the run goes on into the world
         if (rt_trace & RT_TRACE_HOSTCALL) hostfn_report();
         stats_line();

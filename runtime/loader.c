@@ -11,11 +11,9 @@
 #include <string.h>
 
 #include "host.h"
+#include "dispatch.h"
 #include "layout.h"
 #include "platform/platform.h"
-
-// hostfn.c, for the loader only.
-uint64_t hostfn_register_observer(const char *name, GuestFn fn, uint64_t original);
 
 enum { DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8,
        DT_INIT = 12, DT_FINI = 13, DT_JMPREL = 23, DT_INIT_ARRAY = 25, DT_FINI_ARRAY = 26, DT_INIT_ARRAYSZ = 27,
@@ -407,6 +405,69 @@ static void mark_used(int observers, const char *name) {
 
 // Order (MNG loader.c:216-224): observer (JUMP_SLOT only), override by name, own definition, other modules in load
 // order, weak -> 0, strong -> named fatal stub. Overrides also replace a module's own symbols.
+// Keep the raw native target separate from its callable address. A mod's Orig
+// trampoline must bypass its hook, while LookupSymbol and game imports see it.
+static struct { const char *name; uint64_t guest, native, callable; } native_symbols[2048];
+static int nnative;
+
+static void native_import(Cpu *c) {
+    const char *name = hostfn_name(c->pc);
+    uint64_t guest = ldr_symbol(name);
+    if (plugins_native_hook(guest, 1)) {
+        rt_forward(c, guest);
+        return;
+    }
+    rt_original(c);
+}
+
+static void prepare_native_symbols(void) {
+    for (int i = 0; i < hostfn_table_size(0); i++) {
+        const char *name = hostfn_table_name(0, i);
+        if (!name) continue;
+        if (nnative == 2048) rt_fatal("loader: too many native symbol definitions");
+        uint64_t guest = ldr_symbol(name);
+        uint64_t raw = hostfn_register(name, hostfn_override(name));
+        uint64_t callable = plugins_native_hook(guest, 0)
+            ? hostfn_register_observer(name, native_import, raw) : raw;
+        native_symbols[nnative++] = (__typeof__(native_symbols[0])){name, guest, raw, callable};
+    }
+}
+
+// LookupSymbol returns the real guest address, since exlaunch reads and patches
+// that address. An unhooked function pointer still needs the native backend when
+// invoked through the guest dispatcher.
+static void native_guest_entry(Cpu *c) {
+    for (int i = 0; i < nnative; i++) {
+        if (native_symbols[i].guest != c->pc) continue;
+        rt_call(c, native_symbols[i].native, 0);
+        return;
+    }
+    rt_fatal("loader: no native target for guest symbol %#llx", (unsigned long long)c->pc);
+}
+
+void ldr_native_dispatch(void) {
+    for (int i = 0; i < nnative; i++) {
+        uint64_t guest = native_symbols[i].guest;
+        if (guest && !plugins_native_hook(guest, 0) && rt_dispatch_lookup(guest))
+            rt_dispatch_reroute(guest, native_guest_entry);
+    }
+}
+
+uint64_t ldr_callable(const char *name) {
+    for (int i = 0; i < nnative; i++)
+        if (!strcmp(native_symbols[i].name, name)) return native_symbols[i].callable;
+    return ldr_symbol(name);
+}
+
+int rt_host_native(Cpu *c, uint64_t guest) {
+    for (int i = 0; i < nnative; i++) {
+        if (!guest || native_symbols[i].guest != guest) continue;
+        rt_call(c, native_symbols[i].native, 0);
+        return 1;
+    }
+    return 0;
+}
+
 static Res resolve(Mod *m, uint32_t si, int jump) {
     Res *cache = jump ? &m->res_jump[si] : &m->res_plain[si];
     if (cache->kind != RES_UNSET) return *cache;
@@ -421,14 +482,14 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
     // any other own symbol. A host override of the name still wins and stays counted.
     int own_code = sym_defined(m, si) && !hostfn_override(name);
     if (jump && m->pub.plugin && ldr_plugin_import && !own_code) {
-        uint64_t to = (f = hostfn_override(name)) ? hostfn_register(name, f) : guest;
+        uint64_t to = (f = hostfn_override(name)) ? ldr_callable(name) : guest;
         if (!to) to = hostfn_register(name, unresolved_stub);
         r = (Res){hostfn_register_observer(name, ldr_plugin_import, to), RES_OBSERVER};
     } else if (jump && (f = hostfn_observer(name))) {
         r = (Res){hostfn_register_observer(name, f, guest), RES_OBSERVER};
         mark_used(1, name);
     } else if ((f = hostfn_override(name))) {
-        r = (Res){hostfn_register(name, f), RES_OVERRIDE};
+        r = (Res){ldr_callable(name), RES_OVERRIDE};
         mark_used(0, name);
     } else if (guest) {
         r = (Res){guest, RES_GUEST};
@@ -551,6 +612,7 @@ void ldr_load(const char *exefs_dir) {
     nmods = n;
     ovr_used = calloc(hostfn_table_size(0) + 1, sizeof(int));
     obs_used = calloc(hostfn_table_size(1) + 1, sizeof(int));
+    prepare_native_symbols();
     for (int i = 0; i < nmods; i++) {
         relocate_table(&mods[i], mods[i].rela, mods[i].nrela);
         relocate_table(&mods[i], mods[i].jmprel, mods[i].njmprel);

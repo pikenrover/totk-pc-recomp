@@ -164,6 +164,36 @@ static void ov_keyboard_state(Cpu *c) {
     plat_mutex_unlock(&lock);
 }
 
+// The single-state SDK overloads have no count argument or return value.
+static void npad_state(Cpu *c, uint32_t style) {
+    uint64_t id = c->x[1];
+    c->x[1] = 1;
+    c->x[2] = id;
+    npad_states(c, style);
+}
+static void ov_state_full_key(Cpu *c) { npad_state(c, STYLE_FULL_KEY); }
+static void ov_state_handheld(Cpu *c) { npad_state(c, STYLE_HANDHELD); }
+static void ov_state_joycon(Cpu *c) { npad_state(c, 0); }
+static void ov_mouse_state(Cpu *c) { c->x[1] = 1; ov_mouse_states(c); }
+
+// There is no touch device on the desktop. Preserve the SDK ABI and report an
+// empty sample instead of opening Horizon's HID service during plugin startup.
+static void ov_initialize_touch(Cpu *c) { (void)c; }
+static void ov_touch_state5(Cpu *c) {
+    void *out = arg_p(c, 0);
+    if (!out) rt_fatal("nn::hid::GetTouchScreenState: null output");
+    memset(out, 0, 16 + 5 * 40);
+    *(int64_t *)out = (int64_t)plat_now_ms();
+}
+HOST_OVERRIDE("_ZN2nn3hid21InitializeTouchScreenEv", ov_initialize_touch);
+HOST_OVERRIDE("_ZN2nn3hid19GetTouchScreenStateILm5EEEvPNS0_16TouchScreenStateIXT_EEE", ov_touch_state5);
+HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", ov_state_full_key);
+HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", ov_state_handheld);
+HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", ov_state_joycon);
+HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", ov_state_joycon);
+HOST_OVERRIDE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", ov_state_joycon);
+HOST_OVERRIDE("_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE", ov_mouse_state);
+
 // ---- vibration and six-axis sensor (MacNativeGames hid_feedback.c)
 // Handles are the SDK's (nn::hid::utility, sdk+0x4a6e00 and sdk+0x4a6ab0): byte 0 the style index (3 full-key,
 // 4 handheld), byte 1 the controller id, byte 2 the device (vibration 0 left / 1 right, six-axis 2). Every call under

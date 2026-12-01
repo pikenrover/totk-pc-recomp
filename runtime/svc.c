@@ -122,7 +122,7 @@ static void get_info(Cpu *c, uint64_t pc) {
     }
     switch (id) {
     case 0: v = 7; break;                       // core mask
-    case 1: v = 0x0ffffffff0000000ull; break;   // priority mask
+    case 1: v = ~0ull; break;   // priority mask
     case 8: v = 0; break;                       // debugger attached
     case 10: v = 0; break;                      // idle tick count
     case 11:                                    // random entropy

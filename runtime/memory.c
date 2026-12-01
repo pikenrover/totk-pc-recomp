@@ -559,12 +559,22 @@ static uint32_t stack_move(int unmap, uint64_t dst, uint64_t src, uint64_t n) {
     if (!inside(dst, n, L.stack)) return R_INVALID_REGION;
     int in_heap = inside(src, n, (RtRange){L.heap.base, heap_size});
     int in_alias = inside(src, n, L.alias);
-    if (!in_heap && !in_alias) return R_INVALID_REGION;
+    int in_module = module_data(src, n);
+    if (!in_heap && !in_alias && in_module < 0) return R_INVALID_REGION;
     plat_mutex_lock(&lock);
     uint32_t r = R_OK;
     if (in_alias && !alias_all_mapped(src, n)) {
         r = R_INVALID_REGION;
         goto out;
+    }
+    if (!unmap && in_module >= 0) {
+        const RtLoaded *m = ldr_module(in_module);
+        for (uint64_t off = src - m->base; off < src - m->base + n; off += PAGE) {
+            if ((module_page_perm(in_module, off) & 7) != PERM_RW) {
+                r = R_INVALID_REGION;
+                goto out;
+            }
+        }
     }
     unsigned found = nstack_maps;
     for (unsigned i = 0; i < nstack_maps; i++)
@@ -752,11 +762,12 @@ uint32_t mem_query(uint64_t a, RtMemoryInfo *out) {
             break;
         }
         if (a >= m->src && a < send) {
-            r = (RtMemoryInfo){.base = m->src, .size = m->size, .state = ST_NORMAL, .perm = PERM_NONE, .attr = 4};
+            r = (RtMemoryInfo){.base = m->src, .size = m->size, .state = module_data(m->src, m->size) >= 0 ? ST_CODEDATA : ST_NORMAL,
+                               .perm = PERM_NONE, .attr = 4};
             break;
         }
         uint64_t lo = r.base, hi = r.base + r.size;
-        uint64_t b = r.state == ST_FREE ? m->dst : r.state == ST_NORMAL ? m->src : 0;
+        uint64_t b = r.state == ST_FREE ? m->dst : (r.state == ST_NORMAL || r.state == ST_CODEDATA) ? m->src : 0;
         uint64_t e = b + m->size;
         if (!b) continue;
         if (e <= a && e > lo) lo = e;

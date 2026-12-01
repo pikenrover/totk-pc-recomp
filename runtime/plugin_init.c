@@ -32,10 +32,10 @@
 //   - It picks a random free range in the ASLR region (GetSystemTick seeds it) for its process-memory aliases. Our
 //     ASLR region is almost all host ranges, so a free pool of POOL_SIZE is reserved after the alias region.
 //   - GetInfo 65001 (svc.c) gives it the current process handle; MapProcessMemory maps main's .text and its own pages
-//     at the picked address. Guest addresses are host addresses and the modules are not file-backed, so an alias is a
-//     copy: its pages hold the source's bytes when mapped, and the words written through it are written into the
-//     source when it is unmapped and when the init returns. That is how the stubs reach the plugin's image and the
-//     hook branches reach main's .text.
+//     at the picked address. On Linux the first alias gives its module shared backing, so writes are immediately
+//     visible through every alias of those pages. The Windows fallback
+//     copies pages and flushes changed words on unmap and at the end of init. The source is still never executed: the
+//     lifted functions run its validated hooks.
 //   - nn::oe::GetDisplayVersion is answered with this build's game version, so the plugin picks its table for the
 //     installed game without the applet services.
 //   - GetInfo 6, 16 and 17, the total memory and the system resource size and use, are constants (memory.c
@@ -52,6 +52,14 @@
 // alias calls, svc and import counts, the tick offset, a refusal), plugin<N>.img (the plugin's image after its init,
 // all segments) and plugin<N>.pre.img (the same after loading and relocation, before the init).
 // TOTK_PLUGIN_TICK_OFFSET adds to every GetSystemTick, so two runs pick different aliases.
+#ifndef _WIN32
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,7 +92,7 @@
 // Horizon memory states and permissions of QueryMemory, and results.
 enum { ST_FREE = 0, ST_CODE = 3, ST_CODEDATA = 4, ST_SHARED_CODE = 0xF, ST_INACCESSIBLE = 0x10 };
 enum { PERM_R = 1, PERM_RW = 3, PERM_RX = 5 };
-#define R_OK 0u
+#define R_SUCCESS 0u
 #define R_INVALID_ADDRESS 0xcc01u
 #define R_INVALID_STATE 0xd401u
 #define R_INVALID_HANDLE 0xe401u
@@ -103,7 +111,7 @@ static uint64_t pool_base;
 static int running;   // a plugin's init runs: svcs and imports are counted
 static int play;      // plugins_start: a refused SVC fails the plugin instead of ending the process
 static char failed[256];   // play: why the running init was refused
-static uint64_t svc_count[0x80], info_count[18], info_65001;
+static uint64_t svc_count[0x80], info_count[19], info_65001;
 static struct { const char *name; uint64_t calls; } imports[MAX_IMPORTS];
 static int nimports;
 static uint8_t **pre;   // per loaded module: its image before the plugins' inits
@@ -190,6 +198,50 @@ static void flush(Alias *al) {
     memcpy(al->snap, now, al->size);   // flushed: a later flush writes only what changes after this one
 }
 
+#ifndef _WIN32
+// Linux can give every alias the same backing pages as its module. A copied
+// alias does not make hook writes immediately visible to another alias, which
+// breaks plugins that install several hooks through independently kept maps.
+static struct { uint64_t base, size; int fd; } shared_modules[RT_MAX_MODULES];
+static int nshared_modules;
+static int shared_alias(uint64_t dst, uint64_t src, uint64_t size) {
+    const char *shared = cfg_get("TOTK_PLUGIN_SHARED_ALIASES");
+    if (shared && !strcmp(shared, "0")) return 0;
+    const RtLoaded *m = module_holding(src, size);
+    if (!m) return 0;
+    int k = 0;
+    while (k < nshared_modules && shared_modules[k].base != m->base) k++;
+    if (k == nshared_modules) {
+        if (k == RT_MAX_MODULES) rt_fatal("plugins: too many shared modules");
+        int fd = (int)syscall(SYS_memfd_create, "totk-plugin-module", 1u);
+        if (fd < 0 || ftruncate(fd, (off_t)m->size)) rt_fatal("plugins: cannot create shared module backing");
+        void *copy = mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (copy == MAP_FAILED) rt_fatal("plugins: cannot map shared module backing");
+        memcpy(copy, (const void *)(uintptr_t)m->base, m->size);
+        munmap(copy, m->size);
+        void *at = mmap((void *)(uintptr_t)m->base, m->size, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_FIXED, fd, 0);
+        if (at == MAP_FAILED) rt_fatal("plugins: cannot share the module's reserved range");
+        // Module permissions are tracked by memory.c, including the SDK RELRO.
+        for (uint64_t off = 0; off < m->size;) {
+            RtMemoryInfo q;
+            mem_query(m->base + off, &q);
+            uint64_t end = q.base + q.size;
+            if (end <= m->base + off || end > m->base + m->size) end = m->base + m->size;
+            unsigned prot = q.perm & 2 ? PLAT_PROT_RW : q.perm & 1 ? PLAT_PROT_READ : PLAT_PROT_NONE;
+            if (!plat_mem_protect(m->base + off, end - m->base - off, prot))
+                rt_fatal("plugins: cannot restore shared module permissions");
+            off = end - m->base;
+        }
+        shared_modules[nshared_modules++] = (__typeof__(shared_modules[0])){m->base, m->size, fd};
+    }
+    void *p = mmap((void *)(uintptr_t)dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                   shared_modules[k].fd, (off_t)(src - m->base));
+    if (p == MAP_FAILED) rt_fatal("plugins: cannot map shared process alias");
+    return 1;
+}
+#endif
+
 static uint32_t process_memory(int unmap, uint64_t dst, uint32_t process, uint64_t src, uint64_t size) {
     if (process != CUR_PROCESS) return R_INVALID_HANDLE;
     if (!size || ((dst | src | size) & (PAGE - 1))) return R_INVALID_ADDRESS;
@@ -203,7 +255,7 @@ static uint32_t process_memory(int unmap, uint64_t dst, uint32_t process, uint64
             al->snap = NULL;
             al->live = 0;
             al->unmapped = 1;
-            return R_OK;
+            return R_SUCCESS;
         }
         return R_INVALID_STATE;
     }
@@ -227,11 +279,14 @@ static uint32_t process_memory(int unmap, uint64_t dst, uint32_t process, uint64
     Alias *al = &aliases[naliases];
     al->snap = malloc(size);
     if (!al->snap) rt_fatal("plugin-init: out of memory for a %#llx byte alias", (unsigned long long)size);
-    memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, size);
+#ifndef _WIN32
+    if (!shared_alias(dst, src, size))
+#endif
+        memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, size);
     memcpy(al->snap, (const void *)(uintptr_t)src, size);
     *al = (Alias){dst, src, size, al->snap, 1, 0};
     naliases++;
-    return R_OK;
+    return R_SUCCESS;
 }
 
 // ---- svcs and imports
@@ -258,7 +313,7 @@ static int plugin_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x01: case 0x06: case 0x1E: case 0x27: case 0x74: case 0x75: return 0;
     case 0x29: {
         uint32_t id = (uint32_t)c->x[1];
-        if ((id >= 2 && id <= 7) || (id >= 12 && id <= 17)) {
+        if ((id >= 2 && id <= 7) || (id >= 12 && id <= 18)) {
             info_count[id]++;
             return 0;
         }
@@ -279,9 +334,8 @@ static int plugin_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     return 1;
 }
 
-// The plugin's return address of the import call running on this thread, 0 outside one. rt_original runs the guest
-// definition with x30 = RT_RET_HOST, so a host override behind it (nn::fs) sees the host as its caller; this names the
-// plugin (fs_host.c fail_caller).
+// The plugin's return address of the import call running on this thread, 0 outside one.
+// Keep it for diagnostics if a nested host call replaces LR with RT_RET_HOST (fs_host.c fail_caller).
 static __thread uint64_t import_lr;
 
 uint64_t plugins_import_caller(void) { return import_lr; }
@@ -422,7 +476,7 @@ static void write_record(const char *refused) {
         if (svc_count[i]) fprintf(f, "%s\"%#x\": %llu", first ? "" : ", ", i, (unsigned long long)svc_count[i]), first = 0;
     fputs("},\n\"get_info\": {", f);
     first = 1;
-    for (int i = 0; i < 18; i++)
+    for (int i = 0; i < 19; i++)
         if (info_count[i]) fprintf(f, "%s\"%d\": %llu", first ? "" : ", ", i, (unsigned long long)info_count[i]), first = 0;
     if (info_65001) fprintf(f, "%s\"65001\": %llu", first ? "" : ", ", (unsigned long long)info_65001);
     fputs("},\n\"imports\": {", f);
@@ -527,6 +581,13 @@ void plugin_init_run(Cpu *c, const RtLoaded *sdk) {
     plat_exit(0);
 }
 
+#if !RT_PLUGIN_COUNT
+int plugins_native_hook(uint64_t guest, int enabled_only) {
+    (void)guest; (void)enabled_only;
+    return 0;
+}
+#endif
+
 // ---- at every start
 #if RT_PLUGIN_COUNT
 static const struct { const char *module; int set; const char *sha256; } plugin_tab[] = {
@@ -551,6 +612,19 @@ static const RtLoaded *loaded(const char *name) {
     for (int i = 0; i < ldr_count(); i++)
         if (!strcmp(ldr_module(i)->name, name)) return ldr_module(i);
     return NULL;
+}
+
+extern uint8_t rt_patch_on[];
+
+// Native imports normally bypass lifted SDK functions. Send a hooked import through
+// its lifted entry while any owning set is on; that entry applies the normal mod order.
+int plugins_native_hook(uint64_t guest, int enabled_only) {
+    for (int i = 0; i < NWRITES; i++) {
+        const RtLoaded *m = loaded(write_tab[i].module);
+        if (!m || strcmp(m->name, "sdk") || guest != m->base + write_tab[i].off) continue;
+        if (!enabled_only || rt_patch_on[plugin_tab[write_tab[i].plugin].set]) return 1;
+    }
+    return 0;
 }
 
 // TOTK_PLUGIN_TRACE = 1: the first call of each hook entry (patches.h RT_PLUGIN_ROOTS: callbacks, replace and call

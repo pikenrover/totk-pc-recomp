@@ -89,6 +89,14 @@ static uint64_t make_pool(NVNmemoryPool *p, void *storage, uint64_t size, uint32
 static void probe_device_and_pools(void) {
     CALL(nvnDeviceBuilderSetDefaults, U(&devb));
     CHECK((uint8_t)CALL(nvnDeviceInitialize, U(&dev), U(&devb)) == 1, "DeviceInitialize");
+    CALL(nvnDeviceSetWindowOriginMode, U(&dev), 1);
+    CHECK(CALL(nvnDeviceGetWindowOriginMode, U(&dev)) == 1, "upper-left window origin getter");
+    CALL(nvnDeviceSetWindowOriginMode, U(&dev), 0);
+    CHECK(CALL(nvnDeviceGetWindowOriginMode, U(&dev)) == 0, "lower-left window origin getter");
+    CALL(nvnDeviceSetDepthMode, U(&dev), 1);
+    CHECK(CALL(nvnDeviceGetDepthMode, U(&dev)) == 1, "zero-near depth mode getter");
+    CALL(nvnDeviceSetDepthMode, U(&dev), 0);
+    CHECK(CALL(nvnDeviceGetDepthMode, U(&dev)) == 0, "minus-w-near depth mode getter");
     int abi[2] = {0, 0};
     CALL(nvnDeviceGetInteger, U(&dev), 0, U(&abi[0]));
     CALL(nvnDeviceGetInteger, U(&dev), 1, U(&abi[1]));

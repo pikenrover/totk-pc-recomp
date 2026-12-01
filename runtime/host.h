@@ -116,6 +116,7 @@ typedef struct { const char *name; GuestFn fn; } RtHostEntry;
     __attribute__((used, RT_HOST_SECTION(obs))) static const RtHostEntry RT_CAT(rt_obs_, __COUNTER__) = {sym, fn}
 uint64_t hostfn_register(const char *name, GuestFn fn);    // synthetic address; before hostfn_seal only. The same
                                                            // (name, fn) pair returns the same address
+uint64_t hostfn_register_observer(const char *name, GuestFn fn, uint64_t original);
 GuestFn hostfn_override(const char *name);                 // NULL if none
 GuestFn hostfn_observer(const char *name);                 // NULL if none
 void hostfn_add_override(const char *name, GuestFn fn);    // an override outside the linker table (probes); before
@@ -129,7 +130,8 @@ void hostfn_count(int on);                                 // count host-functio
 void hostfn_report(void);                                  // call count per host function to stderr, busiest first
 int hostfn_table_size(int observers);                      // linked HOST_OVERRIDE (0) / HOST_OBSERVER (1) entries
 const char *hostfn_table_name(int observers, int i);       // symbol of linked entry i, NULL past the end
-uint64_t rt_original(Cpu *c);                              // inside an observer: call the guest definition with the
+uint64_t rt_forward(Cpu *c, uint64_t fn);                  // forward a guest call, preserving its caller LR and pc
+uint64_t rt_original(Cpu *c);                              // inside an observer: forward to the guest definition with the
                                                            // current x0..x7, return x0. Uses c->pc, so call it before
                                                            // anything that changes c->pc (rt_call restores it)
 uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...);         // host -> guest, section 2.3. n <= 8 arguments, each read
@@ -223,6 +225,10 @@ extern GuestFn ldr_plugin_import;                          // set before ldr_loa
 int ldr_count(void);
 int ldr_plugins_gone(uint32_t *key);                       // layout plugins whose file is gone; mixes their paths into key
 const RtLoaded *ldr_module(int i);                         // order: main, subsdk0, sdk
+int plugins_native_hook(uint64_t guest, int enabled_only);
+int rt_host_native(Cpu *c, uint64_t guest);              // call an SDK Orig through its native replacement, if any
+void ldr_native_dispatch(void);                         // after dispatch table construction
+uint64_t ldr_callable(const char *name);                 // exported function with native overrides and plugin hooks
 uint64_t ldr_symbol(const char *name);                     // exported definition, 0 if none
 uint64_t ldr_plt_stub(const char *module, const char *name); // PLT stub whose GOT slot holds name, 0 if none
 const char *ldr_describe(uint64_t a, char *buf, int n);    // "main+0x1234 (symbol+0x10)", "host <name>", or the address;
@@ -354,7 +360,7 @@ void *rt_patch_page(void);                                 // the page the patch
 // Contested sites (recomp/patches.py `ordered`): a site two or more ordered sets patch runs the one that is on with the
 // lowest rank (a tie: the one later in the patch file); rt_patch_pick[] holds its place, 1 up, 0 for none.
 typedef struct {
-    const char *module;                                    // "main"
+    const char *module;                                    // "main" or an SDK module
     uint32_t offset;                                       // the site's module offset
     const int16_t *sets;                                   // its ordered sets, in the order its C tests them
     int nsets;

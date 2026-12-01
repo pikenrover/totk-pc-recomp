@@ -82,7 +82,7 @@ import patches  # noqa: E402
 
 ALLOWED_SVCS = {0x01: 'SetHeapSize', 0x06: 'QueryMemory', 0x1E: 'GetSystemTick', 0x27: 'OutputDebugString',
                 0x29: 'GetInfo', 0x74: 'MapProcessMemory', 0x75: 'UnmapProcessMemory'}
-ALLOWED_INFO = {2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 65001}   # 6, 7, 16, 17: runtime/plugin_init.c header
+ALLOWED_INFO = {2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 65001}   # 6, 7, 16, 17: runtime/plugin_init.c header
 # Reviewed one by one: SNPrintf and snprintf format into the caller's buffer; GetDisplayVersion is answered by the
 # runtime with the build's game version; mersenne_twister_engine<uint64_t, ...>::_M_gen_rand (Full Inventory
 # Expansion's alias picker) refills the state of the engine object it is given, which lives in the plugin's .bss;
@@ -97,7 +97,7 @@ SNPRINTF = '_ZN2nn4util8SNPrintfEPcmPKcz'
 OS_MUTEX = {'_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi', '_ZN2nn2os9LockMutexEPNS0_9MutexTypeE',
             '_ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE', '_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE'}
 OS_TIME = {'_ZN2nn2os22GetSystemTickFrequencyEv', '_ZN2nn2os16GetCurrentThreadEv'}
-ALLOWED_IMPORTS = SAFE_LIBC | {SNPRINTF, '_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE', MT_GEN_RAND,
+ALLOWED_IMPORTS = SAFE_LIBC | {'_ZN2nn2ro12LookupSymbolEPmPKc', '_ZN2nn3hid21InitializeTouchScreenEv', SNPRINTF, '_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE', MT_GEN_RAND,
                                '_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi', '_ZN2nn2os22GetSystemTickFrequencyEv'}
 # nn::fs functions the runtime serves on the host (runtime/fs_host.c): a plugin's files live on the mounts it opens,
 # the SD card (MountSdCard, <profile>/sdcard) or the game's RomFS with the mods' files over it.
@@ -128,7 +128,28 @@ LANGUAGE = {'_ZN2nn2oe18GetDesiredLanguageEv', '_ZN2nn8settings6detail15GetLangu
 # libc ones above (the caller's buffers and the game's heap), SNPrintf (the caller's buffer), the sdk's mutexes and
 # thread and tick queries (the game's threads use the same ones), the host file functions above and the language
 # (runtime/ov_system.c). Nothing that talks to a service or changes memory mappings.
-REACH_IMPORTS = SAFE_LIBC | {SNPRINTF} | OS_MUTEX | OS_TIME | HOST_FS | LANGUAGE
+# Single-state input overloads use the host backend, and nn::ro resolves through
+# the native loader. Network availability is explicitly offline on this backend.
+HOST_PLUGIN_API = {
+    '_ZN2nn2ro12LookupSymbolEPmPKc',
+    '_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj',
+    '_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj',
+    '_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj',
+    '_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj',
+    '_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj',
+    '_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE',
+    '_ZN2nn3hid19GetTouchScreenStateILm5EEEvPNS0_16TouchScreenStateIXT_EEE',
+    '_ZN2nn4nifm10InitializeEv', '_ZN2nn4nifm18IsNetworkAvailableEv', '_ZN2nn4nifm20SubmitNetworkRequestEv',
+    '_ZN2nn6socket10InitializeERKNS0_6ConfigE', '_ZN2nn6socket4SendEiPKvmi',
+    '_ZN2nn6socket6SocketEiii', '_ZN2nn6socket7ConnectEiPK8sockaddrj',
+    '_ZN2nn6socket8InetAtonEPKcP7in_addr', '_ZN2nn6socket9InetHtonsEt',
+}
+# These SDK libc adapters enter the same game-provided locks, condition variables,
+# thread-local storage and per-thread reentrancy records used by the SDK itself.
+SDK_LIBC = {'__syscall_' + name for name in (
+    'cond_broadcast', 'cond_wait', 'exit', 'getreent', 'lock_acquire', 'lock_acquire_recursive',
+    'lock_release', 'lock_release_recursive', 'tls_create', 'tls_get')}
+REACH_IMPORTS = HOST_PLUGIN_API | SDK_LIBC | SAFE_LIBC | {SNPRINTF} | OS_MUTEX | OS_TIME | HOST_FS | LANGUAGE
 # Besides the lists above, a plugin may call what the game's main imports (game_imports): the game runs on those paths,
 # so the runtime serves them, through its overrides or the lifted sdk, on every thread. Left out are the imports the
 # game calls once at boot or not at all in play, where a second call from a plugin would meet a path nothing has run:
@@ -299,6 +320,25 @@ def relocation_end(word, orig, site, at):
     return data + 8 if form and data % 8 == 0 and quad(word, data) in targets else None
 
 
+def call_tail_trampoline(word, orig, site, at):
+    """A relocated BL encoded as movz/movk x30, site+4; b target.
+
+    The branch's callee returns straight to site+4, so this form has no trailing
+    jump back. Validate both the complete LR value and the branch destination.
+    """
+    if orig & 0xFC000000 != 0x94000000:
+        return False
+    value = 0
+    for i in range(4):
+        w = word(at + 4 * i)
+        if w is None or w & 0xFFE0001F != (0xD280001E if i == 0 else 0xF280001E) | i << 21:
+            return False
+        value |= (w >> 5 & 0xFFFF) << (16 * i)
+    b = word(at + 16)
+    return (value == site + 4 and b is not None and b & 0xFC000000 == 0x14000000
+            and branch_target(b, at + 16) == branch_target(orig, site))
+
+
 def returns_to(word, at, back):
     """The trampoline jumps back to `back` from `at`: b <back>, or out of its range the nop-aligned
     ldr x17, #8; br x17; .quad <back> (exlaunch __fix_instructions)."""
@@ -328,7 +368,18 @@ def orig_trampoline(img, p, original, site):
     """Image offset of code in the plugin's .text that runs the site's original instruction relocated, then jumps back
     to site+4 (exlaunch's Orig trampoline of a replace hook, relocation_end and returns_to), else None."""
     base, word = p['base'], text_words(img, p)
-    for o in range(0, p['text_end'] - 4, 4):
+    if pc_relative(original, site) is None:
+        # Most replace hooks move a prologue verbatim. Find matching words in C
+        # rather than decoding every instruction of a multi-megabyte plugin.
+        needle = struct.pack('<I', original)
+        offsets, o = [], img.find(needle, 0, p['text_end'])
+        while o >= 0:
+            if o % 4 == 0:
+                offsets.append(o)
+            o = img.find(needle, o + 1, p['text_end'])
+    else:
+        offsets = range(0, p['text_end'] - 4, 4)
+    for o in offsets:
         end = relocation_end(word, original, site, base + o)
         if end is not None and returns_to(word, end, site + 4):
             return o
@@ -402,8 +453,12 @@ def check_record(rec, impls, game=frozenset()):
     main = mods.get('main')
     for w in rec['writes']:
         where = f'{w["module"]}+{w["offset"]:#x}'
-        if w['module'] != 'main' or not main or w['offset'] & 3:
+        main = mods.get(w['module'])
+        if w['module'] not in ('main', 'sdk') or not main or w['offset'] & 3:
             reasons.append(f'a write outside main: {where} {w["old"]:#010x} -> {w["new"]:#010x}')
+            continue
+        if w['module'] != 'main' and (not w.get('fn_start') or w['offset'] >= main['text_end']):
+            reasons.append(f'{where}: SDK hooks must replace a function entry')
             continue
         if w['offset'] >= main['text_end']:
             # main's .data and .bss: the init runs at every start before the game's constructors and leaves these
@@ -415,7 +470,7 @@ def check_record(rec, impls, game=frozenset()):
             if w['offset'] < main['data_off']:
                 reasons.append(f"a write into main's .rodata: {where} {w['old']:#010x} -> {w['new']:#010x}")
                 continue
-            hook = {'site': f'main+{w["offset"]:#x}', 'original': f'{w["old"]:#010x}', 'kind': 'data',
+            hook = {'site': f'{w["module"]}+{w["offset"]:#x}', 'original': f'{w["old"]:#010x}', 'kind': 'data',
                     'new': f'{w["new"]:#010x}'}
             if w['offset'] % 8 == 0:
                 p, _ = plugin_word(main['base'] & ~0xFFFFFFFF | w['new'])
@@ -427,14 +482,20 @@ def check_record(rec, impls, game=frozenset()):
         stub = branch_target(w['new'], site)
         link = bool(w['new'] >> 31)
         p, _ = plugin_word(stub) if stub is not None else (None, None)
+        if w['module'] != 'main' and (stub is None or p is None or link):
+            reasons.append(f'{where}: SDK hook must branch to a plugin function')
+            continue
         if stub is None or p is None or w['old'] & 0xFFFFFC1F in (0xD61F0000, 0xD65F0000):
             # Not one of exlaunch's one-word hook shapes below (a word that is no b or bl into the plugin, or one over
             # a br or ret, which would end the per-site alternative): new code in main, lifted in a copy of the
             # function that holds it (recomp/patches.py `code`); code_flow checks where it leads.
-            hooks.append({'site': f'main+{w["offset"]:#x}', 'original': f'{w["old"]:#010x}', 'kind': 'code',
+            hooks.append({'site': f'{w["module"]}+{w["offset"]:#x}', 'original': f'{w["old"]:#010x}', 'kind': 'code',
                           'new': f'{w["new"]:#010x}'})
             continue
         exl = inline_stub(rec['images'][p['name']], stub - p['base'], p)
+        if w['module'] == 'sdk' and exl:
+            reasons.append(f'{where}: SDK hooks must replace a function entry, not insert an inline callback')
+            continue
         if link and exl:   # an inline stub is entered by b: it saves x30 itself
             reasons.append(f"{where}: bl {p['name']}+{stub - p['base']:#x} into an inline-hook stub")
             continue
@@ -447,7 +508,7 @@ def check_record(rec, impls, game=frozenset()):
             # edits). Where the plugin's code comes back into main, entries() makes a function start of the lift.
             o = stub - p['base']
             kind = 'call' if link else 'replace' if w.get('fn_start') else 'branch'
-            hook = {'site': f'main+{w["offset"]:#x}', 'original': f'{w["old"]:#010x}', 'kind': kind,
+            hook = {'site': f'{w["module"]}+{w["offset"]:#x}', 'original': f'{w["old"]:#010x}', 'kind': kind,
                     'target': f'{p["name"]}+{o:#x}'}
             # the Orig trampoline of a replace hook (an `orig` line); a far hook's way back is an entry instead
             orig = orig_trampoline(rec['images'][p['name']], p, w['old'], site) if kind == 'replace' else None
@@ -458,7 +519,7 @@ def check_record(rec, impls, game=frozenset()):
         img, o = rec['images'][p['name']], stub - p['base']
         s = struct.unpack_from('<4IQ', img, o)
         impl, tramp, cb = branch_target(s[1], stub + 4), branch_target(s[3], stub + 12), s[4]
-        hook = {'site': f'main+{w["offset"]:#x}', 'original': f'{w["old"]:#010x}', 'kind': 'inline',
+        hook = {'site': f'{w["module"]}+{w["offset"]:#x}', 'original': f'{w["old"]:#010x}', 'kind': 'inline',
                 'stub': f'{p["name"]}+{o:#x}',
                 'impl': impls.get(impl, f'{impl:#x}' if impl is not None else None),
                 'callback': f'{p["name"]}+{cb - p["base"]:#x}' if p['base'] <= cb < p['base'] + p['text_end'] else f'{cb:#x}',
@@ -475,10 +536,17 @@ def check_record(rec, impls, game=frozenset()):
         word = text_words(rec['images'][tp['name']], tp)
         end = relocation_end(word, w['old'], site, tramp)
         hook['relocated'] = f'{t0:#010x}' + (f' +{(end - tramp) // 4 - 1} words' if end and end != tramp + 4 else '')
-        if end is None:
+        tail_call = call_tail_trampoline(word, w['old'], site, tramp)
+        # A plugin can first remove an instruction and then install an inline
+        # hook over that NOP. Run the trampoline's NOP after the callback, not
+        # the instruction from the unmodified game (UltraCam's output size).
+        if end is None and t0 == NOP and returns_to(word, tramp + 4, site + 4):
+            end = tramp + 4
+            hook['resume'] = f'{NOP:#010x}'
+        if end is None and not tail_call:
             reasons.append(f'{where}: the trampoline {hook["trampoline"]} starts with {t0:#010x}, not the original '
                            f'{w["old"]:#010x} relocated')
-        elif not returns_to(word, end, site + 4):
+        elif not tail_call and not returns_to(word, end, site + 4):
             back = word(end)
             reasons.append(f'{where}: the trampoline\'s word after the relocated original, '
                            f'{back if back is not None else 0:#010x} at {tp["name"]}+{end - tp["base"]:#x}, is no b '
@@ -804,7 +872,7 @@ def entries(rec, hooks, module):
     main, p = mods['main'], mods[module]
     hooks = [h for h in hooks if not header_site(h)]   # never run: no way back into main, no code to seed
     out = {int(h['site'].split('+')[1], 16) + 4 for h in hooks
-           if h['kind'] == 'branch' or h['kind'] == 'replace' and not h.get('trampoline')}
+           if h['site'].startswith('main+') and (h['kind'] == 'branch' or h['kind'] == 'replace' and not h.get('trampoline'))}
     out |= {o for h in hooks for o in h.get('back', ())}   # where a `code` hook's new words lead in main (code_flow)
     base, img = p['base'], rec['images'][module]
     roots = {base + int(h['target'].split('+')[1], 16) for h in hooks
@@ -830,7 +898,7 @@ def plugin_lines(rec, hooks, name, record_dir, module):
     text_sha = hashlib.sha256(img[:p['text_end']]).hexdigest()
     image = json.dumps((Path(record_dir) / p['image']).resolve().as_posix(), ensure_ascii=False)
     lines.append(f'plugin {name} {p["name"]} {text_sha} {image}')
-    own = {int(h['site'].split('+')[1], 16): h for h in hooks}
+    own = {(h['site'].split('+')[0], int(h['site'].split('+')[1], 16)): h for h in hooks}
     # A word of main's .data or .bss that is no pointer into a plugin's .text (a data hook without a target, and not
     # the upper half of one with a target) shapes no lifted code, and the game may hold another value there at play
     # than in the service run: Self Recall of Zonai Fieldworks takes its storage off a pool size that grows with the
@@ -838,9 +906,9 @@ def plugin_lines(rec, hooks, name, record_dir, module):
     # (runtime/plugin_init.c check_writes), and the word keeps what the init wrote at play.
     pointers = {o for o, h in own.items() if h['kind'] == 'data' and h.get('target')}
     for w in rec['writes']:
-        if w['module'] == 'main' and w['offset'] in own:
-            h, o = own[w['offset']], w['offset']
-            if h['kind'] == 'data' and o not in pointers and o - 4 not in pointers:
+        if (w['module'], w['offset']) in own:
+            h, o = own[w['module'], w['offset']], w['offset']
+            if h['kind'] == 'data' and (w['module'], o) not in pointers and (w['module'], o - 4) not in pointers:
                 lines.append(f'expect {name} {w["module"]} {o:x} * *')
             else:
                 lines.append(f'expect {name} {w["module"]} {o:x} {w["old"]:08x} {w["new"]:08x}')
@@ -851,7 +919,7 @@ def plugin_lines(rec, hooks, name, record_dir, module):
         return mod, int(off, 16)
 
     for h in hooks:
-        site = int(h['site'].split('+')[1], 16)
+        site_module, site = at(h['site'])
         if header_site(h):
             continue
         if h['kind'] == 'inline':
@@ -863,25 +931,25 @@ def plugin_lines(rec, hooks, name, record_dir, module):
             stub_at = mods[sm]['base'] + so
             impl = branch_target(struct.unpack_from('<I', rec['images'][sm], so + 4)[0], stub_at + 4)
             seeds.setdefault(sm, set()).add(impl - mods[sm]['base'])
-            lines.append(f'site {name} main {site:x} {u(h["original"]):08x} @call:{sm}+{so:x} {u(h["original"]):08x}')
+            lines.append(f'site {name} {site_module} {site:x} {u(h["original"]):08x} @call:{sm}+{so:x} {u(h.get("resume", h["original"])):08x}')
         elif h['kind'] == 'data':
             if h.get('target', '').startswith(module + '+'):
                 seeds.setdefault(module, set()).add(at(h['target'])[1])
         elif h['kind'] == 'code':
             # new code in main, lifted in a copy of its function (recomp/patches.py `code`); its plugin targets are
             # seeds and its main targets entries (entries())
-            lines.append(f'code {name} main {site:x} {u(h["original"]):08x} {u(h["new"]):08x}')
+            lines.append(f'code {name} {site_module} {site:x} {u(h["original"]):08x} {u(h["new"]):08x}')
             for t in h.get('to', ()):
                 tm, to = at(t)
                 seeds.setdefault(tm, set()).add(to)
         else:
             tm, to = at(h['target'])
             seeds.setdefault(tm, set()).add(to)
-            new = next(w['new'] for w in rec['writes'] if w['module'] == 'main' and w['offset'] == site)
-            lines.append(f'site {name} main {site:x} {u(h["original"]):08x} {new:08x}')
+            new = next(w['new'] for w in rec['writes'] if w['module'] == site_module and w['offset'] == site)
+            lines.append(f'site {name} {site_module} {site:x} {u(h["original"]):08x} {new:08x}')
             if h['kind'] == 'replace' and h.get('trampoline'):
                 rm, ro = at(h['trampoline'])
-                lines.append(f'orig {name} {rm} {ro:x} main {site:x}')
+                lines.append(f'orig {name} {rm} {ro:x} {site_module} {site:x}')
     back, ahead = entries(rec, hooks, module)
     if ahead:
         seeds.setdefault(module, set()).update(ahead)
@@ -931,7 +999,7 @@ def emit(results, args):
             continue
         name = f'mod_{key.lower()}'
         own = hooks_of(hooks, module)
-        sites = [int(h['site'].split('+')[1], 16) for h in own]
+        sites = [int(h['site'].split('+')[1], 16) for h in own if h['site'].startswith('main+')]
         over = sorted({b for a in sites for b in builtin.get(a, [])})
         label = f'{mod}/{rel}'.encode('ascii', 'replace').decode()
         sets.append([f'set {name} TOTK_MODPATCH_{key} 0 ordered   # {label}'] + plugin_lines(rec, own, name, record_dir,

@@ -967,3 +967,41 @@ HOST_OVERRIDE("_ZN2nn4time48CalculateStandardUserSystemClockDifferenceByUserERKN
 HOST_OVERRIDE("_ZN2nn2pl22GetSharedFontLoadStateENS0_14SharedFontTypeE", ov_font_state);
 HOST_OVERRIDE("_ZN2nn2pl20GetSharedFontAddressENS0_14SharedFontTypeE", ov_font_address);
 HOST_OVERRIDE("_ZN2nn2pl17GetSharedFontSizeENS0_14SharedFontTypeE", ov_font_size);
+
+// Resolve through the native loader, since this process has no Switch rtld list.
+static void ov_lookup_symbol(Cpu *c) {
+    uint64_t *out = arg_p(c, 0);
+    const char *name = arg_p(c, 1);
+    if (!out || !name) { ret_x(c, 0xF601); return; }
+    *out = ldr_symbol(name);
+    ret_x(c, *out ? 0 : 0xD401);
+}
+HOST_OVERRIDE("_ZN2nn2ro12LookupSymbolEPmPKc", ov_lookup_symbol);
+
+// The native backend has no Horizon network manager or guest socket handles.
+// Report network unavailability so optional mod telemetry stays offline; calls
+// made despite that result fail instead of entering an absent Switch service.
+static void ov_network_noop(Cpu *c) { ret_x(c, 0); }
+static void ov_socket_unavailable(Cpu *c) { ret_x(c, (uint64_t)-1); }
+static void ov_inet_htons(Cpu *c) {
+    uint16_t n = (uint16_t)arg_x(c, 0);
+    ret_x(c, (uint16_t)(n << 8 | n >> 8));
+}
+static void ov_inet_aton(Cpu *c) {
+    unsigned a, b, d, e; char tail;
+    const char *text = arg_p(c, 0);
+    uint8_t *out = arg_p(c, 1);
+    if (!text || !out || sscanf(text, "%u.%u.%u.%u%c", &a, &b, &d, &e, &tail) != 4 ||
+        a > 255 || b > 255 || d > 255 || e > 255) { ret_x(c, 0); return; }
+    out[0] = a; out[1] = b; out[2] = d; out[3] = e;
+    ret_x(c, 1);
+}
+HOST_OVERRIDE("_ZN2nn4nifm10InitializeEv", ov_network_noop);
+HOST_OVERRIDE("_ZN2nn4nifm18IsNetworkAvailableEv", ov_network_noop);
+HOST_OVERRIDE("_ZN2nn4nifm20SubmitNetworkRequestEv", ov_network_noop);
+HOST_OVERRIDE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", ov_network_noop);
+HOST_OVERRIDE("_ZN2nn6socket4SendEiPKvmi", ov_socket_unavailable);
+HOST_OVERRIDE("_ZN2nn6socket6SocketEiii", ov_socket_unavailable);
+HOST_OVERRIDE("_ZN2nn6socket7ConnectEiPK8sockaddrj", ov_socket_unavailable);
+HOST_OVERRIDE("_ZN2nn6socket8InetAtonEPKcP7in_addr", ov_inet_aton);
+HOST_OVERRIDE("_ZN2nn6socket9InetHtonsEt", ov_inet_htons);

@@ -515,18 +515,26 @@ class Emitter:
     def unpatched_copy(self, entry, end, refs):
         """C of the function [entry, end) without its patched sites, named orig_name(entry): what a plugin's replace
         hook calls as the original (its trampoline, recomp/patches.py `orig`). Its own fall-back fb_ is renamed too."""
-        kept = self.patched
+        kept, copies = self.patched, self.copies
         self.patched = {a: alts for a, alts in kept.items() if not entry <= a < end}
+        # Orig must bypass both the entry hook and whole-function code copies.
+        # Otherwise a replacement with an internal code patch calls itself again.
+        self.copies = {a: sets for a, sets in copies.items() if a != entry}
         try:
             lines, r = self.function(entry, end)
         finally:
-            self.patched = kept
+            self.patched, self.copies = kept, copies
         refs |= r
         text = '\n'.join(lines).replace(f'fb_{entry:x}(', f'fbo_{entry:x}(')
         head = f'void {fname(entry)}(Cpu *c) {{'
         if head not in text:
             raise patches.PatchError(f'{entry:#x}: no function head to rename for its unpatched copy')
-        return text.replace(head, f'void {orig_name(entry)}(Cpu *c) {{', 1)
+        text = text.replace(head, f'void {orig_name(entry)}(Cpu *c) {{', 1)
+        if self.mod.name == 'sdk':
+            text = text.replace(f'void {orig_name(entry)}(Cpu *c) {{',
+                                f'void {orig_name(entry)}(Cpu *c) {{\n'
+                                f'    if (rt_host_native(c, {hx(entry)})) return;', 1)
+        return text
 
     def function(self, entry, end):
         """(lines of C, referenced function starts) for the guest function [entry, end)."""
@@ -755,7 +763,7 @@ def chunk_text(name, number, emitter, fns):
     if emitter.uses_picks:
         protos += 'extern uint8_t rt_patch_pick[];\n'
     vdef = '#define RT_VLOCALS 1\n' if emitter.v_locals else ''   # runtime/simd.h: the V-locals accessors
-    return (header(f'{name} chunk {number:04d}') + vdef + '#include "cpu.h"\n#include "simd.h"\n\n' + protos
+    return (header(f'{name} chunk {number:04d}') + vdef + '#include "cpu.h"\n#include "simd.h"\nint rt_host_native(Cpu *, uint64_t);\n\n' + protos
             + '\n' + '\n\n'.join(body) + '\n')
 
 

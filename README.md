@@ -7,6 +7,165 @@
 >
 > The game is built from your files on your machine, so the result contains the game. It is for your own use. Do not share it.
 
+## ZGW and UltraCam compatibility fork
+
+This is an unofficial, source-only fork of [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp).
+It adds runtime and generator fixes needed by **Zelda Gone Wild (ZGW) 1.0.7** and its bundled **UltraCam Calamity
+3.5.0 BETA TEST**. No Nintendo game content, mod downloads, keys, saves, generated game code or playable binaries
+are included. Obtain the game and mods separately under their respective terms. The MIT license covers this
+project's code; it does not license Nintendo's content or the mods.
+
+Verified configuration: **TotK 1.2.1, Linux x86-64-v3 (AVX2/FMA)**. Both bundled plugins load (82 UltraCam hooks and
+102 ZGW hooks). Save loading, rendering, ordinary controls, and repeated freecam entry, translation, elevation,
+rotation and exit were tested. This is limited compatibility testing, not a full playthrough. Windows, x86-64-v2,
+other game updates and other mod versions have not been verified with these changes. UltraCam's optional network
+console is offline, and its raw keyboard/mouse/touchscreen input is not implemented; controller input works,
+including the recomp's keyboard bindings that emulate a controller.
+[Test results and known limitations](docs/zgw-validation.md) are recorded separately.
+
+The changes support SDK entry hooks and native originals, preserve caller addresses through import observers,
+implement shared process-memory aliases on Linux, and fix original-function recursion and an upper-lane FMOV
+write in generated C. Preserving the caller address is necessary for UltraCam to read its own controls while it
+suppresses the game's input during freecam. See [mod support](docs/mods.md#code-plugins-exefs-subsdk) for details.
+
+### Compile with ZGW on Linux
+
+Use this fork's source for **both** the runtime and the generator. An upstream setup AppImage or its prebuilt
+`libtotkrt.a` does not contain these fixes. The commands below build the runtime from source and deliberately omit
+`--runtime-lib`. Do not mix an older setup's automatic rebuild with this build; rebuild with these commands when
+you change the mod. No custom setup release is provided by this fork.
+
+1. Clone this fork and follow [Building from source](docs/building.md), including its Linux toolchain requirements,
+   Python environments, `config.local.toml`, extraction/verification of your own **1.2.1** game files, and shader
+   translator build. The examples below assume the default extracted paths `build/extracted/v121/exefs` and
+   `build/extracted/v121/romfs`. If you use another work directory, adjust the paths throughout.
+
+   ```sh
+   git clone https://github.com/pikenrover/totk-pc-recomp.git
+   cd totk-pc-recomp
+   ```
+
+2. Create the private build folders, then unpack your separately obtained ZGW 1.0.7 installation so it has this
+   layout. Keep the mod folder name and plugin order unchanged between the service run and the final build. Use
+   the UltraCam bundled with this mod; do not add a second UltraCam plugin alongside it.
+
+   ```sh
+   mkdir -p 'build/zgw/mods/Zelda Gone Wild' build/zgw/build-cache
+   mkdir -p build/zgw/profile/sdcard/UltraCam/TOTK/Config
+   ```
+
+   ```text
+   build/zgw/mods/Zelda Gone Wild/
+     exefs/
+       subsdk1                 # bundled UltraCam
+       subsdk2                 # ZGW
+       ...                     # the mod's ExeFS patch files
+     romfs/
+       ...                     # the mod's assets
+   ```
+
+   Copy your mod's working UltraCam configuration into
+   `build/zgw/profile/sdcard/UltraCam/TOTK/Config/`. A Switch/emulator SD-card path beginning with
+   `UltraCam/TOTK/Config/` maps to that folder. Keep the supplied files, including `Inputs.yaml`, rather than
+   replacing them with only the settings below. The verified configuration uses these values in `Heap.ini`:
+
+   ```ini
+   [HeapScale]
+   TextureHeap = 1.13
+   RSDB = 1.10
+   GameUI = 1.01
+   ```
+
+   Set `AutoConnect = False` under `[Console]` in `Console.ini`. The larger RSDB heap is needed for ZGW's added
+   records. These are settings to edit in your own configuration, not a redistribution of the mod's config files.
+
+3. Collect ZGW's ExeFS patches, lift the game and its two plugins, and build an initial executable for the plugin
+   service runs. Run these commands from the repository root in Bash. They assume the Python environments and
+   compiler dependencies from step 1 are ready.
+
+   ```sh
+   ZGW_EXEFS="$PWD/build/extracted/v121/exefs"
+   ZGW_ROMFS="$PWD/build/extracted/v121/romfs"
+   ZGW_MODS="$PWD/build/zgw/mods"
+   ZGW_PROFILE="$PWD/build/zgw/profile"
+   ZGW_PLUGINS="$ZGW_MODS/Zelda Gone Wild/exefs/subsdk1,$ZGW_MODS/Zelda Gone Wild/exefs/subsdk2"
+
+   .venv/bin/python tools/exefs_patches.py \
+     --exefs "$ZGW_EXEFS" --mods "$ZGW_MODS" \
+     --patches recomp/patches-v121.txt --out build/zgw/patches-exefs.txt \
+     --status build/zgw/build-cache/exefs.status --data build/zgw/build-cache/exefs.data
+
+   .venv/bin/python recomp/gen.py \
+     --exefs "$ZGW_EXEFS" --plugins "$ZGW_PLUGINS" \
+     --patches build/zgw/patches-exefs.txt --out generated/zgw
+
+   .venv-py314/bin/python tools/make_romfs_patches.py --version v121
+
+   .venv/bin/python tools/build_game.py --version v121 --cpu v3 \
+     --gen generated/zgw --out build/zgw \
+     --exefs "$ZGW_EXEFS" --romfs "$ZGW_ROMFS" --profile "$ZGW_PROFILE"
+   ```
+
+4. Run and validate each plugin's constructor twice. This discovers the hooks from your local files and generates
+   the patch sets; no precomputed game-derived hook record ships in the repository.
+
+   ```sh
+   .venv/bin/python tools/exefs_plugins.py \
+     --exe build/zgw/totk --out build/zgw/plugin-service \
+     --mods "$ZGW_MODS" --exefs "$ZGW_EXEFS" \
+     --patches build/zgw/patches-exefs.txt --patches-out build/zgw/patches-plugins.txt \
+     --status build/zgw/build-cache/plugins.status --entries-out build/zgw/plugin-entries.txt
+   ```
+
+   Both plugins must be accepted before continuing. The tested files report 82 and 102 hooks. A refused plugin's
+   reason is in the output and `plugins.status`; do not force it on. If the tool reports missing function entries
+   in `plugin-entries.txt`, use the installer's entry-discovery procedure in `installer/steps.py` rather than
+   editing generated C. That was not required by the tested ZGW 1.0.7 installation.
+
+5. Lift again with those validated hooks, build the final executable, and check its runtime:
+
+   ```sh
+   .venv/bin/python recomp/gen.py \
+     --exefs "$ZGW_EXEFS" --plugins "$ZGW_PLUGINS" \
+     --patches build/zgw/patches-plugins.txt --out generated/zgw
+
+   .venv/bin/python tools/exefs_patches.py \
+     --exefs "$ZGW_EXEFS" --status build/zgw/build-cache/exefs.status \
+     --data build/zgw/build-cache/exefs.data --folded generated/zgw/main/folded.txt
+
+   .venv/bin/python tools/build_game.py --version v121 --cpu v3 \
+     --gen generated/zgw --out build/zgw \
+     --exefs "$ZGW_EXEFS" --romfs "$ZGW_ROMFS" --profile "$ZGW_PROFILE"
+
+   cp totk.ini.example build/zgw/totk.ini
+   build/zgw/totk --selftest
+   build/zgw/totk --probe-kernel
+   ```
+
+   Set `mods_rebuild = off` under `[mods]` in `build/zgw/totk.ini` for this manual build. To prepare shaders, follow
+   [the shader preparation step](docs/building.md#build), placing your locally built `totk_xlate` and its `.id`
+   beside `build/zgw/totk`, then run:
+
+   ```sh
+   .venv-py314/bin/python tools/prepare_shaders.py build/zgw --version v121 \
+     --exefs "$ZGW_EXEFS" --romfs "$ZGW_ROMFS"
+   build/zgw/totk
+   ```
+
+   Back up your saves before importing them into the profile. At startup, confirm both plugins have their hooks
+   enabled in `build/zgw/logs/totk.log` and that the mod is enabled with its code on the Mods tab. The supplied
+   `Inputs.yaml` uses **ZL + Down** to enter and exit freecam; the sticks move/rotate it and L/R lower/raise it.
+   Release the shortcut fully between toggles. Test that normal character controls return after exiting.
+
+### Sharing and contributing these changes
+
+Publish source changes, tests and build instructions with the existing MIT license and third-party notices.
+Keep `build/`, `generated/`, local game/mod files, configuration containing personal paths, credentials, saves,
+plugin-service `.img` dumps, shader caches, and the compiled game executable out of commits and release uploads.
+The local build includes game- and mod-derived code and is not a redistributable artifact of this fork.
+Run `python tools/check_content.py --staged` before committing and review the staged diff; the content guard is a
+check against accidental inclusion, not a legal determination. The mod authors retain their own rights and terms.
+
 ## Status
 
 Early development. The game is playable on Windows and Linux; visual bugs and crashes are still expected.

@@ -428,3 +428,7 @@ NVN_API(nvnCommandBufferOverrideSubtileSize) { (void)c; }          // NVN 55 hin
 NVN_API(nvnCommandBufferSetZCullZF32CompressionEnable) { (void)c; }
 // nvnProgramGetSubtileSize (NVN 55): its signature is not identified
 NVN_API(nvnProgramGetSubtileSize) { (void)c; rt_fatal("nvn: nvnProgramGetSubtileSize: signature not identified"); }
+
+// Resolver wrappers used by mods query the modes they are about to preserve.
+NVN_API(nvnDeviceGetWindowOriginMode) { ret_x(c, ((const dev_t_ *)arg_p(c, 0))->origin); }
+NVN_API(nvnDeviceGetDepthMode) { ret_x(c, ((const dev_t_ *)arg_p(c, 0))->depth_mode); }

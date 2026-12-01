@@ -81,7 +81,7 @@ int hostfn_table_size(int observers) {
     __asm__("" : "+r"(p), "+r"(e));
     int n = 0;
     for (; p < e; p++) n += p->name != NULL;
-    return n;
+    return n + (observers ? 0 : nadded);
 }
 
 const char *hostfn_table_name(int observers, int i) {
@@ -89,7 +89,7 @@ const char *hostfn_table_name(int observers, int i) {
     __asm__("" : "+r"(p), "+r"(e));
     for (; p < e; p++)
         if (p->name && i-- == 0) return p->name;
-    return NULL;
+    return !observers && i >= 0 && i < nadded ? added[i].name : NULL;
 }
 
 void hostfn_add_override(const char *name, GuestFn fn) {
@@ -204,6 +204,7 @@ void hostfn_seal(void) {
     sealed = 1;
     int n = rt_linked_modules(mods, 16);
     rt_dispatch_init(mods, n);
+    ldr_native_dispatch();
 }
 
 uint64_t hostfn_calls(void) {
@@ -249,9 +250,15 @@ uint64_t rt_original(Cpu *c) {
     uint64_t i = (c->pc - RT_HOSTFN_BASE) >> 4;
     if ((c->pc & 15) || i >= (uint64_t)nslots || !slots[i].original)
         rt_fatal("rt_original at %#llx: not inside an observer with a guest definition", (unsigned long long)c->pc);
+    return rt_forward(c, slots[i].original);
+}
+
+// Import observers forward an existing guest call. Keep its real return address:
+// SDK hooks can inspect LR to distinguish a plugin's own reads from the game's.
+// Lifted RET returns through the host stack, so forwarding needs no sentinel.
+uint64_t rt_forward(Cpu *c, uint64_t fn) {
     uint64_t lr = c->x[30], pc = c->pc;
-    c->x[30] = RT_RET_HOST;
-    c->pc = slots[i].original;
+    c->pc = fn;
     rt_dispatch(c);
     c->x[30] = lr;
     c->pc = pc;
