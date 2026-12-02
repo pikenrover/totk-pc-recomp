@@ -220,7 +220,25 @@ use the Linux procedure. Do not copy the Linux executable or its runtime archive
    Copy your mod's working UltraCam configuration into
    `build/zgw/profile/sdcard/UltraCam/TOTK/Config/`. A Switch/emulator SD-card path beginning with
    `UltraCam/TOTK/Config/` maps to that folder. Keep the supplied files, including `Inputs.yaml`, rather than
-   replacing them with only the settings below. The verified configuration uses these values in `Heap.ini`:
+   replacing them with only the settings below.
+
+   In `Main.ini`, keep UltraCam's dynamic timing enabled and disable its forced frame lock and delta-time cap:
+
+   ```ini
+   [FPS]
+   DynamicFPS = True
+   AlwaysForceFrameLock = False
+   CapDeltaTimeToFPS = False
+   ```
+
+   The bundled defaults (`MaxFPS = 30.00` with the forced lock enabled) hold gameplay at 30 fps even when the recomp
+   receives a higher frame-rate setting. UltraCam replaces the game's time-step function, so `DynamicFPS = False`
+   does not hand timing back to the recomp: with `MaxFPS = 30.00`, it advances the simulation by 1/30 second per
+   frame and doubles game speed at 60 fps. Keep dynamic timing enabled while the recomp controls the frame limit.
+   Rebuild with this fork's current generator: its original-function copies retain UltraCam's internal timing
+   patches. Older copies discard those patches and can still run too fast even with dynamic timing enabled.
+
+   The verified configuration uses these values in `Heap.ini`:
 
    ```ini
    [HeapScale]

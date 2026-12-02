@@ -1100,9 +1100,24 @@ class Generator(unittest.TestCase):
                         f'code mod_x main {FN + 4:x} aa1303e0 d503201f'])
         c = self.emit(t, 'main', m, m + 12, origs=[m])
         copy = c[c.index(f'void fo_{m:x}(Cpu *c) {{'):c.index(f'static void fw0_{m:x}(Cpu *c) {{')]
-        self.assertNotIn('rt_patch_on', copy)
+        self.assertIn(f'if (rt_patch_on[0]) {{ __attribute__((musttail)) return fow0_{m:x}(c); }}', copy)
         self.assertNotIn(f'fw0_{m:x}(c)', copy)
         self.assertIn(f'fw0_{m:x}(c)', c[:c.index(f'void fo_{m:x}')])
+        variant = c[c.index(f'static void fow0_{m:x}(Cpu *c) {{'):c.index(f'void fo_{m:x}')]
+        self.assertIn('/* hint */', variant)
+        self.assertNotIn(f'{pb + 0x4200:#x}', variant)
+
+    def test_original_keeps_internal_site_patches(self):
+        # UltraCam writes its time step before calling the VFR original and NOPs an internal store so the
+        # original cannot overwrite it. Only the entry hook must be bypassed, not that NOP or other fixes.
+        pb, m = self.bases['plugin0'], self.bases['main'] + FN
+        t = self.table(f'site mod_x main {FN:x} aa0003f3 {b(m, pb + 0x4200):08x}',
+                       [f'orig mod_x plugin0 2000 main {FN:x}', 'seed plugin0 4200',
+                        f'site mod_x main {FN + 4:x} aa1303e0 d503201f'])
+        c = self.emit(t, 'main', m, m + 12, origs=[m])
+        copy = c[c.index(f'void fo_{m:x}(Cpu *c) {{'):]
+        self.assertIn('if (rt_patch_on[0]) { /* hint */ } else {', copy)
+        self.assertNotIn(f'{pb + 0x4200:#x}', copy)
 
     def test_branch_hook_on_a_flag_write_leaves_with_the_flags_before_it(self):
         # cmp x0, x1; cmp x2, x3 (b to the plugin's trampoline, which runs the cmp); b.eq +8; ret; ret

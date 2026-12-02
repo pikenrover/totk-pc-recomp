@@ -68,9 +68,10 @@ run's record; the design follows #845 by itaskaev2):
     (`@call` below), so the trampoline (the original relocated, b site+4) never runs.
   - `seed`: function starts of the module the lift must have (the callbacks, the hook impls, branch targets).
   - `orig`: the plugin calls its replace hook's original through the trampoline at <module>+<offset>; the generator
-    lifts the function at <function module>+<function offset> a second time without its patched sites
-    (fo_<address>) and lists that copy at the trampoline's address in <module>'s function table, so the call reaches
-    the original code and not the hook again.
+    lifts the function at <function module>+<function offset> a second time bypassing its entry hook
+    (fo_<address>) and lists that copy at the trampoline's address in <module>'s function table. Internal site and
+    code patches remain active: a plugin may patch an internal store to preserve values it set before calling
+    the original. Code-patched originals use separate fow<set>_<address> copies that also bypass the entry hook.
   - `code`: one word the init writes into a game module's .text that is new code there rather than one of the hook
     shapes above (SageWheel's `adrp x17; add x17, x17, #lo; br x17` far jumps into the plugin). gen.py lifts the
     function holding it a second time with all of the set's code words in place of the module's (fw<set>_<address>,

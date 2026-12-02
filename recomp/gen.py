@@ -90,7 +90,7 @@ def fname(a):
 
 
 def orig_name(a):
-    """The unpatched copy of the function at a that a plugin's replace hook reaches as its original (patches.py `orig`)."""
+    """The copy bypassing a's entry hook that a plugin reaches as its original (patches.py `orig`)."""
     return f'fo_{a:x}'
 
 
@@ -306,7 +306,7 @@ class Emitter:
         self.patched = patched or {}   # {address: [(set index, [replacement words])]} (recomp/patches.py)
         self.picks = picks or {}       # {contested site: (pick index, {ordered set: value})} (recomp/patches.py)
         self.spins = spins or {}       # {spin wait back-edge: its head} (recomp/patches.py `spin`)
-        self.origs = origs or set()    # functions also emitted unpatched, as orig_name() (recomp/patches.py `orig`)
+        self.origs = origs or set()    # functions also emitted bypassing their entry hook (patches.py `orig`)
         # recomp/patches.py `code`: {address: [(set index, new word)]} and the copies they make ({function start: [set
         # index in file order]}, code_copies)
         self.codes = codes or {}
@@ -513,28 +513,42 @@ class Emitter:
         return insns
 
     def unpatched_copy(self, entry, end, refs):
-        """C of the function [entry, end) without its patched sites, named orig_name(entry): what a plugin's replace
-        hook calls as the original (its trampoline, recomp/patches.py `orig`). Its own fall-back fb_ is renamed too."""
-        kept, copies = self.patched, self.copies
-        self.patched = {a: alts for a, alts in kept.items() if not entry <= a < end}
-        # Orig must bypass both the entry hook and whole-function code copies.
-        # Otherwise a replacement with an internal code patch calls itself again.
+        """C bypassing the entry hook, named orig_name(entry): what a plugin calls through its original trampoline.
+        Internal site patches remain: a hook can write output before calling the original and patch an internal
+        store so that output survives. Its own fall-back fb_ is renamed too."""
+        kept, copies, codes, overlays = self.patched, self.copies, self.codes, self._overlays
+        self.patched = {a: alts for a, alts in kept.items() if a != entry}
+        # Code copies must bypass the entry hook too, while retaining internal code edits.
         self.copies = {a: sets for a, sets in copies.items() if a != entry}
+        self.codes = {a: alts for a, alts in codes.items() if a != entry}
+        self._overlays = {}
+        variants = []
         try:
             lines, r = self.function(entry, end)
+            for k in copies.get(entry, ()):
+                variant = self.code_copy(entry, end, k, refs)
+                variants.append(variant.replace(f'fw{k}_{entry:x}(', f'fow{k}_{entry:x}(')
+                                .replace(f'fbw{k}_{entry:x}(', f'fbow{k}_{entry:x}('))
         finally:
             self.patched, self.copies = kept, copies
+            self.codes, self._overlays = codes, overlays
         refs |= r
         text = '\n'.join(lines).replace(f'fb_{entry:x}(', f'fbo_{entry:x}(')
         head = f'void {fname(entry)}(Cpu *c) {{'
         if head not in text:
             raise patches.PatchError(f'{entry:#x}: no function head to rename for its unpatched copy')
         text = text.replace(head, f'void {orig_name(entry)}(Cpu *c) {{', 1)
+        if variants:
+            self.uses_patches = True
+            dispatch = '\n'.join(f'    if (rt_patch_on[{k}]) {{ {MUSTTAIL} fow{k}_{entry:x}(c); }}'
+                                 for k in copies[entry])
+            text = text.replace(f'void {orig_name(entry)}(Cpu *c) {{',
+                                f'void {orig_name(entry)}(Cpu *c) {{\n{dispatch}', 1)
         if self.mod.name == 'sdk':
             text = text.replace(f'void {orig_name(entry)}(Cpu *c) {{',
                                 f'void {orig_name(entry)}(Cpu *c) {{\n'
                                 f'    if (rt_host_native(c, {hx(entry)})) return;', 1)
-        return text
+        return '\n\n'.join([*variants, text])
 
     def function(self, entry, end):
         """(lines of C, referenced function starts) for the guest function [entry, end)."""

@@ -16,6 +16,34 @@ The [README build guide](../README.md#compile-with-zgw-on-linux) describes the l
 - The runtime library also compiles in full from this fork's source; verification is not limited to overlaying
   changed objects onto the upstream setup's prebuilt runtime archive.
 
+## Frame-rate configuration
+
+The bundled UltraCam `Main.ini` enables its own dynamic FPS control, forced frame lock and delta-time cap with
+`MaxFPS = 30.00`. On the tested Linux installation, gameplay remained at 30 fps despite the recomp's `fps60` and
+`realtime` patches being enabled and changes to its frame-rate limit. Changing only UltraCam's maximum to 60
+produced 60 fps, confirming the separate limiter.
+
+Keep `DynamicFPS = True` and set `AlwaysForceFrameLock = False` and `CapDeltaTimeToFPS = False` under `[FPS]`
+in `profile/sdcard/UltraCam/TOTK/Config/Main.ini`. UltraCam replaces the game's VFR time-step function; disabling
+its dynamic timing does not restore the recomp's time step. With `MaxFPS = 30.00`, the replacement then supplies
+1/30 second per frame even at 60 fps, doubling simulation speed.
+
+The generator also discarded internal site and code patches in the copies reached through a plugin's
+original-function trampoline. UltraCam writes dynamic time into the VFR object, NOPs the original's internal
+store, then calls the original; discarding that NOP let the original overwrite the dynamic time. Keeping dynamic
+timing enabled alone therefore did not fix the old executable. `Emitter.unpatched_copy` now bypasses the entry
+hook while retaining internal site patches and emitting separate original-function code variants. The VFR NOP
+and UltraCam's internal timing load in another hooked function survive the original call.
+
+The initial configuration-only validation incorrectly treated the runtime's game-time/wall-time ratio near 1.000
+as proof of normal simulation speed. That ratio measures the recomp's own patch page; UltraCam's replacement can
+supply a different time step. Copied-profile tests reproduced faster movement on the old executable both with
+dynamic timing disabled and with it restored while `MaxFPS` remained 30. With the generator fix and dynamic timing
+enabled, the same four-second input sequence produced similar displacement at 30, 60 and 90 fps; the old 60 fps
+build moved much farther. Parent-process memory reads also checked UltraCam's dynamic seconds field (approximately
+1/30, 1/60 and 1/90 respectively). All three corrected runs exited successfully. FPS and the runtime clock ratio
+alone are insufficient to validate game speed when a plugin replaces timing functions.
+
 The freecam failure was reproduced before the caller-preservation fix: after entering freecam, UltraCam filtered
 its own controller reads as game reads, so subsequent movement and exit input never reached the native backend.
 Its controller wrapper inspects the guest caller's return address. `rt_original` and the SDK hook forwarder now
